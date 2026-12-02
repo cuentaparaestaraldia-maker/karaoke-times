@@ -1,0 +1,18 @@
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+*.log
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+backend/data/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
