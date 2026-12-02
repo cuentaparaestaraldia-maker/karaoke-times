@@ -2,7 +2,13 @@ import React, { useState } from "react";
 import { FileAudio, Upload, X } from "lucide-react";
 
 interface ImportModalProps {
-  onImport: (file: File, title: string, artist: string, lyrics: string) => Promise<void>;
+  onImport: (
+    file: File,
+    title: string,
+    artist: string,
+    lyrics: string,
+    onStatus: (msg: string) => void
+  ) => Promise<void>;
   onClose: () => void;
 }
 
@@ -12,6 +18,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ onImport, onClose }) =
   const [artist, setArtist] = useState("");
   const [lyrics, setLyrics] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [statusMsg, setStatusMsg] = useState("");
   const [error, setError] = useState("");
 
   const handleFilePick = (f: File | null) => {
@@ -29,9 +36,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({ onImport, onClose }) =
       return;
     }
     setSubmitting(true);
+    setStatusMsg("Preparando...");
     setError("");
     try {
-      await onImport(file, title || file.name, artist || "Artista desconocido", lyrics);
+      await onImport(file, title || file.name, artist || "Artista desconocido", lyrics, setStatusMsg);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error al importar la canción");
@@ -122,7 +130,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ onImport, onClose }) =
               disabled={submitting}
               className="px-5 py-2 rounded-xl bg-gradient-to-r from-fuchsia-600 to-cyan-600 hover:brightness-110 disabled:opacity-50 text-sm font-semibold"
             >
-              {submitting ? "Procesando stems y tono..." : "Separar y crear karaoke"}
+              {submitting ? statusMsg || "Procesando stems y tono..." : "Separar y crear karaoke"}
             </button>
           </div>
         </form>

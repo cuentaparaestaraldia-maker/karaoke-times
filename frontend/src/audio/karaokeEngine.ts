@@ -45,7 +45,7 @@ export class KaraokeAudioEngine {
   private monitorVolume = 0.0;
   private reverbAmount = 0.25;
 
-  public async ensureContext(): Promise<AudioContext> {
+  public getContextSync(): AudioContext {
     if (!this.ctx) {
       this.ctx = new AudioContext({ latencyHint: "interactive" });
       this.instGain = this.ctx.createGain();
@@ -55,15 +55,20 @@ export class KaraokeAudioEngine {
       this.instGain.connect(this.ctx.destination);
       this.voxGain.connect(this.ctx.destination);
     }
-    if (this.ctx.state === "suspended") {
-      await this.ctx.resume();
-    }
     return this.ctx;
+  }
+
+  public async ensureContext(): Promise<AudioContext> {
+    const ctx = this.getContextSync();
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
+    return ctx;
   }
 
   public async loadStems(instrumentalUrl: string, vocalsUrl: string): Promise<number> {
     this.stop();
-    const ctx = await this.ensureContext();
+    const ctx = this.getContextSync();
     const [instResp, voxResp] = await Promise.all([
       fetch(instrumentalUrl),
       fetch(vocalsUrl),
@@ -76,6 +81,15 @@ export class KaraokeAudioEngine {
       ctx.decodeAudioData(instArr),
       ctx.decodeAudioData(voxArr),
     ]);
+    this.instBuffer = instBuf;
+    this.voxBuffer = voxBuf;
+    this.currentOffset = 0;
+    return instBuf.duration;
+  }
+
+  public async loadBuffers(instBuf: AudioBuffer, voxBuf: AudioBuffer): Promise<number> {
+    this.stop();
+    this.getContextSync();
     this.instBuffer = instBuf;
     this.voxBuffer = voxBuf;
     this.currentOffset = 0;

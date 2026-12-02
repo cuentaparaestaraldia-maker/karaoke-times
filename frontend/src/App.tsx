@@ -17,6 +17,11 @@ import {
   Trash2,
   Volume2,
 } from "lucide-react";
+import {
+  generateClientDemoSong,
+  importSongInBrowser,
+  LocalSongEntry,
+} from "./audio/clientProcessor";
 import { KaraokeAudioEngine } from "./audio/karaokeEngine";
 import { ImportModal } from "./components/ImportModal";
 import { LatencyCalibrator } from "./components/LatencyCalibrator";
@@ -33,12 +38,29 @@ function formatTime(sec: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
+function toSummary(pkg: SongPackage): SongSummary {
+  return {
+    id: pkg.id,
+    title: pkg.title,
+    artist: pkg.artist,
+    duration: pkg.duration,
+    status: pkg.status,
+    separationEngine: pkg.separationEngine,
+    hasLyrics: pkg.lyrics.length > 0,
+    noteCount: pkg.pitchNotes.length,
+  };
+}
+
 export default function App() {
   const engineRef = useRef<KaraokeAudioEngine | null>(null);
   if (!engineRef.current) {
     engineRef.current = new KaraokeAudioEngine();
   }
   const engine = engineRef.current;
+
+  // Auto-detected mode: "backend" if local FastAPI is running, otherwise "browser" (GitHub Pages / standalone)
+  const [backendAvailable, setBackendAvailable] = useState<boolean>(false);
+  const localSongsRef = useRef<Map<string, LocalSongEntry>>(new Map());
 
   const [songs, setSongs] = useState<SongSummary[]>([]);
   const [activeSong, setActiveSong] = useState<SongPackage | null>(null);
@@ -80,7 +102,13 @@ export default function App() {
     return saved ? Number(saved) : 45;
   });
 
-  const fetchSongs = useCallback(async () => {
+  const refreshLocalSongList = useCallback(() => {
+    const list = Array.from(localSongsRef.current.values()).map((e) => toSummary(e.pkg));
+    setSongs(list);
+    return list;
+  }, []);
+
+  const fetchBackendSongs = useCallback(async () => {
     const res = await fetch("/api/songs");
     if (res.ok) {
       const data: SongSummary[] = await res.json();
@@ -91,7 +119,8 @@ export default function App() {
   }, []);
 
   const loadSong = useCallback(
-    async (songId: string) => {
+    async (songId: string, useBackendOverride?: boolean) => {
+      const useBackend = useBackendOverride ?? backendAvailable;
       setLoadingSong(true);
       setIsPlaying(false);
       setLiveTrail([]);
@@ -101,6 +130,19 @@ export default function App() {
       setLoopB(null);
 
       try {
+        const localEntry = localSongsRef.current.get(songId);
+        if (!useBackend || localEntry) {
+          if (!localEntry) return;
+          setActiveSong(localEntry.pkg);
+          const dur = await engine.loadBuffers(
+            localEntry.instrumentalBuffer,
+            localEntry.vocalsBuffer
+          );
+          setDuration(dur);
+          setCurrentTime(0);
+          return;
+        }
+
         const res = await fetch(`/api/songs/${songId}`);
         if (!res.ok) throw new Error("No se pudo cargar la canción");
         const pkg: SongPackage = await res.json();
@@ -118,30 +160,68 @@ export default function App() {
         setLoadingSong(false);
       }
     },
-    [engine]
+    [backendAvailable, engine]
   );
 
-  // Initial load
+  // Initial load: probe backend quickly; fall back to 100% browser mode seamlessly
   useEffect(() => {
+    let cancelled = false;
+
     void (async () => {
-      const list = await fetchSongs();
-      if (list.length > 0 && !activeSong) {
-        const ready = list.find((s) => s.status === "ready") ?? list[0];
-        await loadSong(ready.id);
+      let hasBackend = false;
+      try {
+        const ctrl = new AbortController();
+        const timer = window.setTimeout(() => ctrl.abort(), 900);
+        const res = await fetch("/api/health", { signal: ctrl.signal });
+        window.clearTimeout(timer);
+        if (res.ok) {
+          const ct = res.headers.get("content-type") || "";
+          if (ct.includes("application/json")) {
+            hasBackend = true;
+          }
+        }
+      } catch {
+        hasBackend = false;
+      }
+
+      if (cancelled) return;
+      setBackendAvailable(hasBackend);
+
+      if (hasBackend) {
+        const list = await fetchBackendSongs();
+        if (list.length > 0 && !cancelled) {
+          const ready = list.find((s) => s.status === "ready") ?? list[0];
+          await loadSong(ready.id, true);
+          return;
+        }
+      }
+
+      // 100% browser mode: synthesize demo song locally with Web Audio API
+      const ctx = engine.getContextSync();
+      const demo = generateClientDemoSong(ctx);
+      localSongsRef.current.set(demo.pkg.id, demo);
+      if (!cancelled) {
+        refreshLocalSongList();
+        await loadSong(demo.pkg.id, false);
       }
     })();
+
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Poll processing songs
+  // Poll processing songs in backend mode
   useEffect(() => {
+    if (!backendAvailable) return;
     const hasProcessing = songs.some((s) => s.status === "processing");
     if (!hasProcessing) return;
     const id = window.setInterval(() => {
-      void fetchSongs();
+      void fetchBackendSongs();
     }, 1800);
     return () => window.clearInterval(id);
-  }, [songs, fetchSongs]);
+  }, [backendAvailable, songs, fetchBackendSongs]);
 
   // 60fps animation loop: audio clock + A-B loop + live mic pitch tracking
   useEffect(() => {
@@ -171,7 +251,6 @@ export default function App() {
 
         if (pitch && t - lastSampleTimeRef.current > 0.025) {
           lastSampleTimeRef.current = t;
-          // Compare against active target note (octave-flexible within ±12 for octave errors, or exact)
           let hitState: PitchSample["hitState"] = "neutral";
           let centsOff = 0;
 
@@ -181,7 +260,6 @@ export default function App() {
             );
             if (target) {
               const targetMidi = target.midi + keyShift;
-              // Allow octave equivalence check for comfort, or direct semitone diff
               let diffSemis = pitch.midi - targetMidi;
               while (diffSemis > 6) diffSemis -= 12;
               while (diffSemis < -6) diffSemis += 12;
@@ -298,31 +376,58 @@ export default function App() {
     }
   };
 
-  const handleImport = async (file: File, title: string, artist: string, lyrics: string) => {
-    const fd = new FormData();
-    fd.append("file", file);
-    fd.append("title", title);
-    fd.append("artist", artist);
-    fd.append("lyrics", lyrics);
-    const res = await fetch("/api/songs/import", { method: "POST", body: fd });
-    if (!res.ok) throw new Error("Error al subir la canción");
-    const created = await res.json();
-    await fetchSongs();
-    // Wait briefly and load if ready
-    setTimeout(() => {
-      void loadSong(created.id);
-    }, 1500);
+  const handleImport = async (
+    file: File,
+    title: string,
+    artist: string,
+    lyrics: string,
+    onStatus: (msg: string) => void
+  ) => {
+    if (backendAvailable) {
+      onStatus("Subiendo y procesando en servidor...");
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("title", title);
+      fd.append("artist", artist);
+      fd.append("lyrics", lyrics);
+      const res = await fetch("/api/songs/import", { method: "POST", body: fd });
+      if (!res.ok) throw new Error("Error al subir la canción");
+      const created = await res.json();
+      await fetchBackendSongs();
+      setTimeout(() => {
+        void loadSong(created.id, true);
+      }, 1500);
+      return;
+    }
+
+    // 100% in-browser processing
+    const ctx = await engine.ensureContext();
+    const entry = await importSongInBrowser(ctx, file, title, artist, lyrics, onStatus);
+    localSongsRef.current.set(entry.pkg.id, entry);
+    refreshLocalSongList();
+    await loadSong(entry.pkg.id, false);
   };
 
   const handleDeleteSong = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    await fetch(`/api/songs/${id}`, { method: "DELETE" });
-    const list = await fetchSongs();
-    if (activeSong?.id === id) {
-      setActiveSong(null);
-      engine.stop();
-      setIsPlaying(false);
-      if (list.length > 0) void loadSong(list[0].id);
+    if (backendAvailable && !localSongsRef.current.has(id)) {
+      await fetch(`/api/songs/${id}`, { method: "DELETE" });
+      const list = await fetchBackendSongs();
+      if (activeSong?.id === id) {
+        setActiveSong(null);
+        engine.stop();
+        setIsPlaying(false);
+        if (list.length > 0) void loadSong(list[0].id, true);
+      }
+    } else {
+      localSongsRef.current.delete(id);
+      const list = refreshLocalSongList();
+      if (activeSong?.id === id) {
+        setActiveSong(null);
+        engine.stop();
+        setIsPlaying(false);
+        if (list.length > 0) void loadSong(list[0].id, false);
+      }
     }
   };
 
@@ -360,13 +465,15 @@ export default function App() {
             </div>
             <div>
               <h1 className="font-extrabold text-base tracking-tight leading-none">Karaoke Times</h1>
-              <span className="text-[11px] text-fuchsia-300/80 font-medium">Desktop Studio MVP</span>
+              <span className="text-[11px] text-fuchsia-300/80 font-medium">
+                {backendAvailable ? "Studio + Backend Local" : "Web Studio (En tu navegador)"}
+              </span>
             </div>
           </div>
           <button
             onClick={() => setShowImport(true)}
             className="p-2 rounded-xl bg-fuchsia-600/90 hover:bg-fuchsia-500 text-white transition shadow"
-            title="Importar canción propia"
+            title="Importar canción propia (.mp3, .wav, .m4a)"
           >
             <Plus className="w-4 h-4" />
           </button>
@@ -457,7 +564,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <Disc3 className={`w-5 h-5 text-fuchsia-400 ${isPlaying ? "animate-spin" : ""}`} />
               <h2 className="text-xl md:text-2xl font-extrabold tracking-tight">
-                {activeSong ? activeSong.title : "Selecciona una canción"}
+                {activeSong ? activeSong.title : "Cargando estudio..."}
               </h2>
             </div>
             {activeSong && (
